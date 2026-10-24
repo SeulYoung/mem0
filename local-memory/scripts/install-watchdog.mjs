@@ -65,8 +65,8 @@ if (bundled) {
 log(`Registered "${WATCHDOG_TASK}": every ${everyMinutes} minutes and 2 minutes after each logon,`);
 log(`hidden, on ${nodeExe}`);
 log("");
-log("It starts the memory server under every IDE-bundled runtime it can find and alerts you when");
-log("one of them cannot come up — which is what an agent upgrade or a broken native module looks like.");
+log("It queries Codex's effective MCP configuration and probes the configured memory server.");
+log("Missing or disabled registration, startup failure and unreadable storage raise an alert.");
 log("");
 log(`Run it once now:      node "${cliPath}" watch`);
 log(`Check the schedule:   schtasks /Query /TN "${WATCHDOG_TASK}"`);

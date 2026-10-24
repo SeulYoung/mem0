@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Local-only MCP server over stdio. Exposes the memory store in ~/.mem0-local
- * as tools the agent can call directly. Nothing leaves the machine.
+ * as tools the agent can call directly.
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -9,9 +9,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 
 import { ensureConfigFile } from "./config.mjs";
 import { describeChanges, fingerprint, readHeartbeat, recordToolFailure, writeHeartbeat } from "./health.mjs";
-import { flushStaleTurns } from "./hooks/_turn-store.mjs";
 import { buildInjectionText, MCP_INSTRUCTIONS } from "./injection.mjs";
-import { isNestedAgentInvocation, isNestedAgentWorkspace } from "./llm.mjs";
 import {
   addMemory,
   deleteMemory,
@@ -32,20 +30,11 @@ routeConsoleToStderr();
 
 function projectDirFromArgv() {
   const index = process.argv.indexOf("--project-dir");
-  const value = index >= 0 ? process.argv[index + 1] : undefined;
-  // Cursor leaves ${workspaceFolder} untouched when there is no workspace.
-  return value && !value.startsWith("${") ? value : undefined;
+  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 const projectDir = projectDirFromArgv();
 const currentProject = () => resolveProject(projectDir);
-
-// The summarisation model runs as a nested Cursor agent that inherits this MCP
-// wiring. It has one job and no use for memory tools, so do not serve it.
-if (isNestedAgentInvocation() || isNestedAgentWorkspace(currentProject().root)) {
-  log("mcp", "declining to serve a nested summarisation agent");
-  process.exit(0);
-}
 
 const config = ensureConfigFile();
 
@@ -57,10 +46,8 @@ async function runTool(name, args) {
   const project = currentProject();
 
   switch (name) {
-    case "memory_context": {
-      const built = await buildInjectionText({ project, config });
-      return { project: project.id, ...built };
-    }
+    case "memory_context":
+      return buildInjectionText({ project, config });
     case "memory_search": {
       const results = await searchMemories({
         query: args.query,
@@ -162,7 +149,6 @@ async function startUp() {
   const wanted = config.inject.enabled && config.inject.mcpInstructions !== false;
   let instructions;
   let store = "unchecked";
-  const memories = null; // Startup checks storage; it no longer delivers memories.
 
   if (wanted) {
     try {
@@ -180,20 +166,9 @@ async function startUp() {
   }
 
   // A probe run is not evidence that anything real happened, so it must not
-  // leave a heartbeat behind for the watchdog to trust — nor write memories.
+  // leave a heartbeat behind for the watchdog to trust.
   if (process.env.MEM0_LOCAL_PROBE !== "1") {
-    writeHeartbeat({ project: project.id, root: project.root, store, memories, changes });
-    // Turns whose `stop` never arrived. `sessionStart` does this too, but that
-    // hook only runs in Cursor: without this line a turn parked in Cursor and
-    // then abandoned would wait for the next Cursor session, however long you
-    // spend in an ACP host. Every host starts this server, so this is the one
-    // claim path that is host-independent.
-    try {
-      const stale = flushStaleTurns((config.capture?.turnTimeoutMinutes ?? 120) * 60 * 1000);
-      if (stale > 0) log("mcp", `flushed ${stale} unfinished turn(s)`);
-    } catch (error) {
-      log("mcp", `could not flush unfinished turns: ${error.message}`);
-    }
+    writeHeartbeat({ project: project.id, root: project.root, store, changes });
   }
 
   return instructions;
@@ -214,7 +189,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       // Context is prose for the agent. Serializing it inside another JSON text
       // block hides its paragraph breaks. No structuredContent either: Claude Code
       // hands the model only that field when present, which dropped the prose.
-      return { content: [{ type: "text", text: result.text }] };
+      return { content: [{ type: "text", text: result }] };
     }
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
   } catch (error) {

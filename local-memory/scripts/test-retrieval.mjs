@@ -242,11 +242,11 @@ function checkQueryReach() {
   check("punctuation does not rescue it", warned("空投宝箱？"));
   // The fix the warning asks for has to switch it off, or it is telling the
   // caller to do something that changes nothing.
-  check("one English word is enough to reach the keyword index", !warned("空投宝箱 chest"));
+  check("adding an English word suppresses the query warning", !warned("空投宝箱 chest"));
   check("an ordinary English query is left alone", !warned("how is the airdrop chest spawned"));
   // Digits are lemmatised alongside letters (/[a-z0-9]+/), so a version number
   // or an error code is a real keyword even with no prose around it.
-  check("a bare number is a keyword, not a dead query", !warned("5.4"));
+  check("a query with digits suppresses the query warning", !warned("5.4"));
   check("an empty query has nothing to warn about", !warned("   "));
 }
 
@@ -281,6 +281,7 @@ try {
     await searchMemories({
       query: `${IDENTIFIER} 怎么用`,
       project: repoOne,
+      kind: "convention",
       topK: 5,
       explain: true,
     }),
@@ -298,7 +299,7 @@ try {
   check(
     "BM25 keyword signal contributes",
     (hit.bm25Score ?? 0) > 0,
-    `bm25Score=${hit.bm25Score} (mem0 lemmatises to ASCII tokens, so identifiers are what BM25 can see)`,
+    `bm25Score=${hit.bm25Score}`,
   );
   check(
     "entity boost contributes — entity store is built, populated and linked",

@@ -238,6 +238,9 @@ check("temporary context is allowed without conflating category with evidence",
 check("larger topK may change ordering",
   search.inputSchema.properties.topK.description.includes("change ordering") &&
   !search.inputSchema.properties.topK.description.includes("extra ones are weaker"));
+check("search guidance distinguishes locating a source from reading its exact values",
+  search.description.includes("known identifier or file path") &&
+  search.description.includes("read that source for exact values"));
 const languageWarning = queryReachWarning('"中文标识符"');
 check("language warning recommends an action without claiming executed signals",
   languageWarning?.includes("search again in English") &&

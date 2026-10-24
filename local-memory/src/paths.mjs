@@ -17,10 +17,8 @@ export const PATHS = {
   vectorDb: path.join(HOME, "vectors.db"),
   /**
    * mem0's change log, plus the recent messages it replays into the extraction
-   * prompt. One file for every repository: mem0 keys that replay on the same
+   * prompt. All repositories share this file: mem0 keys the replay on the same
    * `agent_id` the memories are scoped by, so nothing crosses between them.
-   * Installs from before that carry a `history/` directory of per-repository
-   * files, which nothing reads any more and which can be deleted.
    */
   historyDb: path.join(HOME, "history.db"),
   modelCache: path.join(HOME, "models"),
@@ -30,15 +28,6 @@ export const PATHS = {
    * fastembed owns the flat folders next to it.
    */
   rerankerCache: path.join(HOME, "models", "transformers"),
-  queueDir: path.join(HOME, "queue"),
-  /**
-   * One file per conversation, holding the turn currently in flight: the prompt
-   * written when you sent it, plus the agent's replies as they complete. A turn
-   * only lives here until `stop` hands it to the queue, so a file left behind is
-   * a turn whose end never arrived — `doctor` reports those and the next prompt
-   * in that conversation (or the next session) flushes them.
-   */
-  turnsDir: path.join(HOME, "turns"),
   logDir: path.join(HOME, "logs"),
   logFile: path.join(HOME, "logs", "mem0-local.log"),
   /**
@@ -56,14 +45,14 @@ export const PATHS = {
 };
 
 export function ensureDirs() {
-  for (const dir of [PATHS.home, PATHS.modelCache, PATHS.queueDir, PATHS.turnsDir, PATHS.logDir]) {
+  for (const dir of [PATHS.home, PATHS.modelCache, PATHS.logDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
 }
 
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
-/** Append a line to the local log. Never throws — logging must not break a hook. */
+/** Append a line to the local log. Logging failures do not interrupt the caller. */
 export function log(scope, message, extra) {
   try {
     ensureDirs();

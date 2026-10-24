@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Local memory layer for Cursor, built on the mem0ai npm package. Memories never leave the machine; summarisation runs through the Cursor CLI. No Docker, no Python.",
+  "description": "Repository-scoped memory for coding agents through MCP, backed by local SQLite.",
   "engines": {
     "node": ">=20"
   },
@@ -14,8 +14,6 @@
     "list": "node src/cli.mjs list",
     "stats": "node src/cli.mjs stats",
     "audit": "node src/cli.mjs audit",
-    "install-cursor": "node scripts/install-cursor.mjs",
-    "uninstall-cursor": "node scripts/install-cursor.mjs --uninstall",
     "install-watchdog": "node scripts/install-watchdog.mjs",
     "uninstall-watchdog": "node scripts/install-watchdog.mjs --uninstall",
     "install-sweeper": "node scripts/install-sweeper.mjs",
@@ -23,16 +21,15 @@
     "watch": "node src/cli.mjs watch",
     "smoke": "node scripts/smoke-test.mjs",
     "test:health": "node scripts/test-health.mjs",
+    "test:watchdog": "node scripts/test-watchdog.mjs",
     "test:mcp": "node scripts/test-mcp.mjs",
     "test:mcp-reads": "node scripts/test-mcp-reads.mjs",
     "test:sdk": "node scripts/test-mcp-reads.mjs --sdk",
-    "test:hooks": "node scripts/test-hooks.mjs",
     "test:llm": "node scripts/test-llm.mjs",
     "test:injection": "node scripts/test-injection.mjs",
     "test:prompts": "node scripts/test-prompts.mjs",
     "test:retrieval": "node scripts/test-retrieval.mjs",
     "test:cli": "node scripts/test-cli.mjs",
-    "probe:prompt": "node scripts/probe-prompt-size.mjs",
     "bench:retrieval": "node scripts/bench-retrieval.mjs"
   },
   "dependencies": {

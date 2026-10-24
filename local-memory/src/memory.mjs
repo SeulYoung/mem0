@@ -3,7 +3,6 @@ import fs from "node:fs";
 
 import { DEFAULT_CONFIG, loadConfig, rememberDimension } from "./config.mjs";
 import { createEmbedder } from "./embedder.mjs";
-import { createLlm, resolveApiKey } from "./llm.mjs";
 import { PATHS, ensureDirs, log } from "./paths.mjs";
 import { rerankerConfig, rerankerReady } from "./reranker.mjs";
 
@@ -20,7 +19,7 @@ export function routeConsoleToStderr() {
 }
 
 /**
- * Several Cursor windows (and their hooks) touch the same SQLite files, so put
+ * MCP sessions and CLI commands can share the same SQLite files, so put
  * them in WAL mode: readers stop blocking the writer. The setting is stored in
  * the database file itself, so doing it best-effort on every open is enough.
  */
@@ -44,6 +43,7 @@ async function setWal(...files) {
  */
 export function memoryConfig({ config, embedder, llm, historyDbPath = PATHS.historyDb }) {
   const reranker = rerankerConfig(config);
+  const model = config.llm;
   return {
     embedder: { provider: "langchain", config: { model: embedder } },
     vectorStore: {
@@ -60,11 +60,10 @@ export function memoryConfig({ config, embedder, llm, historyDbPath = PATHS.hist
       : {
           provider: "openai",
           config: {
-            // Never called unless llm.enabled; the OpenAI SDK just refuses to build without a key.
-            // `env:NAME` means the same thing here as it does for the CLI bridge.
-            apiKey: resolveApiKey(config.llm) || "not-needed",
-            model: config.llm?.model || "gpt-4o-mini",
-            ...(config.llm?.baseURL ? { openaiBaseUrl: config.llm.baseURL, baseURL: config.llm.baseURL } : {}),
+            // mem0 requires a client even when all writes use infer: false.
+            apiKey: model?.enabled ? (configuredApiKey(model.apiKey) || "not-needed") : "not-needed",
+            model: model?.model || "gpt-4o-mini",
+            ...(model?.enabled && model.baseURL ? { baseURL: model.baseURL } : {}),
           },
         },
     historyStore: { provider: "sqlite", config: { historyDbPath } },
@@ -74,6 +73,12 @@ export function memoryConfig({ config, embedder, llm, historyDbPath = PATHS.hist
     ...(reranker ? { reranker } : {}),
     ...(config.llm?.customInstructions ? { customInstructions: config.llm.customInstructions } : {}),
   };
+}
+
+function configuredApiKey(value) {
+  if (typeof value !== "string") return undefined;
+  const key = value.trim();
+  return key.startsWith("env:") ? process.env[key.slice(4).trim()] : key;
 }
 
 let base;
@@ -89,15 +94,10 @@ async function openBase() {
   // loadConfig() sets MEM0_TELEMETRY, and mem0 reads it once at module load —
   // so the import in openMemory must stay dynamic and stay after this line.
   const config = loadConfig();
-  base = {
-    config,
-    embedder: createEmbedder(config),
-    // A bridge object means the model is reached through something that is not
-    // an HTTP endpoint (the Cursor CLI); mem0's `langchain` provider is the
-    // extension point for exactly that. Anything else stays on mem0's own client.
-    llm: createLlm(config),
-    llmEnabled: Boolean(config.llm?.enabled),
-  };
+  if (config.llm.enabled && !["openai", "openai-compatible"].includes(config.llm.provider)) {
+    throw new Error(`Unknown llm.provider "${config.llm.provider}". Use "openai".`);
+  }
+  base = { config, embedder: createEmbedder(config) };
   return base;
 }
 
@@ -108,8 +108,7 @@ async function openBase() {
  * not in which instance it goes through — see `scopeFilters`. That is what
  * allows a single instance and a single history database: mem0 keys the messages
  * it replays into the extraction prompt (`## Last k Messages`) on the same
- * field. While a repository was a metadata key of ours, mem0 could not see it,
- * so isolation had to be bought with one instance and one history file each.
+ * field.
  */
 export async function openMemory() {
   const shared = await openBase();
@@ -136,17 +135,13 @@ function toRecord(item) {
     id: item.id,
     text: item.memory,
     // mem0 returns `agent_id` outside `metadata`, like the other identity keys.
-    // The fallback reads a record written before repositories moved into that
-    // field; those are invisible to every scoped read, so this is what lets
-    // `scope: "all"` and the migration script still account for them.
-    project: item.agent_id ?? metadata.project ?? null,
+    project: item.agent_id ?? null,
     projectName: metadata.project_name ?? null,
     kind: metadata.kind ?? null,
     source: metadata.source ?? null,
     sourceHash: metadata.source_hash ?? null,
     // Evidence strength supplied by the writer, deliberately separate from
-    // mem0's query-dependent retrieval score. Every record follows this shape;
-    // missing values are corruption for `audit` to report, not a legacy state.
+    // mem0's query-dependent retrieval score. `audit` reports missing values.
     confidence: metadata.confidence,
     evidence: metadata.evidence,
     confidenceReason: metadata.confidence_reason,
@@ -217,10 +212,6 @@ function visibleIn(record, projectId, scope) {
  * memory in a code repository under `technology` — so this catalog is ours to
  * define, and an agent picks from it with nothing but these words to go on. A
  * label two sessions sort the same fact into differently is worth nothing.
- *
- * `config.capture.kind` ("prompt") is a seventh value on purpose, written only
- * by the capture hook and left out of this catalog so no agent files a curated
- * memory under it. `assertKind` accepts it; the tool schemas do not offer it.
  */
 export const KIND_GUIDE = {
   preference:
@@ -278,9 +269,8 @@ function assertExpiry(kind, expiresAt) {
  * memory is simply never injected again, because injection filters on
  * `inject.kinds`. Silent for the rest of the memory's life; worth a throw here.
  */
-function assertKind(kind, config) {
-  const allowed = [...KINDS, config.capture?.kind ?? "prompt"];
-  if (!allowed.includes(kind)) throw new Error(`Unknown kind "${kind}". Use one of: ${allowed.join(", ")}.`);
+function assertKind(kind) {
+  if (!KINDS.includes(kind)) throw new Error(`Unknown kind "${kind}". Use one of: ${KINDS.join(", ")}.`);
 }
 
 /**
@@ -392,14 +382,6 @@ async function findNearDuplicate(memory, filters, text, similarity) {
 
 export async function addMemory({
   text,
-  /**
-   * The conversation `text` came out of, as mem0's own `Message[]`. Used on the
-   * extraction path only, where mem0 renders it as `role: content` lines and lets
-   * the model mine facts out of both sides. Ignored everywhere else, because the
-   * verbatim path stores one memory *per message* — a whole agent reply would
-   * land in the store as a memory of its own.
-   */
-  messages = null,
   project,
   kind = "note",
   source = "mcp",
@@ -408,7 +390,6 @@ export async function addMemory({
   verifiedAt = null,
   infer = false,
   expiresAt = null,
-  dedupeKey = null,
   dedupe = true,
 }) {
   const trimmed = String(text ?? "").trim();
@@ -416,7 +397,7 @@ export async function addMemory({
   if (!project?.id) throw new Error("A repository is required to store a memory.");
 
   const { memory, config } = await openMemory();
-  assertKind(kind, config);
+  assertKind(kind);
   assertExpiry(kind, expiresAt);
   assertEvidence(evidence);
   const normalizedConfidenceReason = normalizeConfidenceReason(confidenceReason);
@@ -435,7 +416,7 @@ export async function addMemory({
   // ends up stored: with the summarisation model the stored text no longer
   // resembles the input, so comparing texts would let a resubmitted prompt pay
   // for a second extraction.
-  const inputHash = dedupeKey ?? crypto.createHash("md5").update(trimmed).digest("hex");
+  const inputHash = crypto.createHash("md5").update(trimmed).digest("hex");
 
   // mem0 compares memories only on its extraction path, where the model is shown
   // the neighbours and told to report just what is new. Every other path goes
@@ -443,13 +424,10 @@ export async function addMemory({
   // checks below are all that stands between a repeated write and a second copy
   // of the same fact.
   //
-  // This one first, and on its own, because it is the only one that costs
-  // nothing: a keyed lookup, no embedding, so a replayed capture is turned away
-  // without loading the model.
+  // Check exact input first so a replay skips embedding and extraction.
   if (dedupe) {
     const [duplicate] = await findByInputHash(memory, filters, inputHash);
-    // Silent: this exact input has already been through here, so it is a
-    // replayed capture or a repeated command, with nothing for anyone to decide.
+    // Silent: this exact input has already been stored.
     if (duplicate) {
       log("memory", `skipped duplicate input (id=${duplicate.id}) source=${source}`);
       return [];
@@ -458,9 +436,8 @@ export async function addMemory({
 
   await detectDimension();
 
-  // Verbatim path only. On the extraction path mem0 already does this, and better
-  // — it compares facts rather than wording — so running ours there would reject
-  // passages mem0 would have mined a genuinely new fact out of.
+  // Apply this only to verbatim writes. One passage can contain both an
+  // existing fact and a new one, which mem0 handles during extraction.
   if (dedupe && !wantInfer) {
     const near = await findNearDuplicate(memory, filters, trimmed, config.dedupe?.similarity ?? 0.92);
     // Loud, unlike the hash case: the caller wrote something new that an existing
@@ -508,9 +485,8 @@ export async function addMemory({
 
   let result;
   let inferred = wantInfer;
-  const input = wantInfer && Array.isArray(messages) && messages.length > 0 ? messages : trimmed;
   try {
-    result = await memory.add(input, { ...options, infer: wantInfer });
+    result = await memory.add(trimmed, { ...options, infer: wantInfer });
   } catch (error) {
     if (!wantInfer) throw error;
     // The model is optional infrastructure; the memory is not. Keep the text.
@@ -570,7 +546,7 @@ export async function searchMemories({
 }) {
   const { memory, config } = await openMemory();
   await detectDimension();
-  if (kind) assertKind(kind, config);
+  if (kind) assertKind(kind);
 
   const limit = topK ?? config.search?.topK ?? DEFAULT_CONFIG.search.topK;
 
@@ -764,7 +740,7 @@ export async function updateMemory({
   const record = await resolveRecord(id, project);
   const memoryId = record.id;
   const { memory, config } = await openMemory();
-  if (hasKind) assertKind(kind, config);
+  if (hasKind) assertKind(kind);
   const normalizedConfidenceReason = hasConfidenceReason
     ? normalizeConfidenceReason(confidenceReason)
     : undefined;
@@ -886,7 +862,7 @@ export async function deleteMemory(id, project) {
 }
 
 export async function statsMemories() {
-  const { memory, config, embedder, llm } = await openMemory();
+  const { memory, config, embedder } = await openMemory();
   // Read-only and deliberately unscoped: this is the one view across repositories.
   const filters = { user_id: config.userId };
   const raw = await memory.getAll({ filters, topK: STORE_SCAN_LIMIT });
@@ -914,6 +890,8 @@ export async function statsMemories() {
     userId: config.userId,
     dataDir: PATHS.home,
     embedder: embedder.info,
-    llm: llm?.info ?? { provider: config.llm?.enabled ? (config.llm.provider ?? "openai") : "disabled" },
+    llm: config.llm.enabled
+      ? { provider: config.llm.provider, model: config.llm.model }
+      : { provider: "disabled" },
   };
 }

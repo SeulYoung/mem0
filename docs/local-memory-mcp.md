@@ -4,9 +4,9 @@ This page documents this checkout's `local-memory/` adapter. These tools are not
 
 ## Opening retrieval
 
-All MCP hosts receive the same concise initialization instructions (at most 512 characters), without memory text or the full protocol. There is no full-injection compatibility mode. When prior context is needed and absent, call `memory_context` with `{}`; reuse its result unless refreshing or recovering lost context. The tool reads the current repository on every call and returns `{project, count, text}` with the existing curated selection and optional full guidance. It does not perform task-specific retrieval or provide a cross-repository scope.
+When guidance is enabled, all MCP hosts receive the same concise initialization instructions of up to 512 characters. Call `memory_context` with `{}` when prior context is missing. Reuse the result until you need to refresh or recover it. The tool reads the current repository on every call and returns the selected memories and optional guidance as Markdown in `content[0].text`.
 
-This requires the agent to call the tool; initialization no longer guarantees delivery of recent memories. The existing Cursor hook remains independent. Startup still checks store readability and returns a short `NOT WORKING` notice on failure; detailed errors stay in the log.
+When guidance is enabled, startup checks store readability and sends a short `NOT WORKING` notice on failure. Detailed errors go to the log.
 
 `inject.enabled` and `inject.mcpInstructions` control automatic guidance, not explicit access to `memory_context`. Selection uses `inject.recent`, `maxChars` (memory lines only), `kinds` and `reserve`; `includeProtocol` controls full guidance in the context result. The short MCP instructions do not depend on `includeProtocol`.
 
@@ -18,14 +18,14 @@ Search for one specific question about the current task without `kind`. For repo
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `memory_context` | No arguments | `{project, count, text}` with fresh, budgeted recent memories and guidance |
+| `memory_context` | No arguments | Markdown with the repository ID, selection count, selected memories and optional guidance |
 | `memory_get` | Required `id`; `scope` is `project` (default) or `all`; `includeExpired` defaults to false | Current memory record, using the same record fields as search/list |
 | `memory_history` | Required `id`; optional integer `limit`, default 10, range 1–50 | `{record, truncated, entries}`; text history newest first |
 | `memory_search` | Existing query options plus optional boolean `explain`, default false | Existing result wrapper; with explain enabled, records include `scoreDetails` |
 
 `memory_get` accepts a full ID or an unambiguous prefix. Ambiguous prefixes and IDs absent from the requested visible scope return a tool error. Use `includeExpired: true` to inspect an expired record. Explicit `scope: "all"` permits reads across repositories owned by the configured user, but does not grant update or delete permission.
 
-`memory_history` only reads the current repository, including expired records. Deleted records cannot be resolved through this tool, even if their history rows remain in storage. It reports text changes, not a complete audit of metadata. A truncated result means more rows exist; use `node src/cli.mjs history <id>` from the adapter directory for all accessible rows. Existing CLI behavior is unchanged.
+`memory_history` reads text changes for records that still exist in the current repository, including expired records. If the result is truncated, run `node src/cli.mjs history <id>` from the adapter directory for the full text history.
 
 For example, send this argument object to `memory_search`:
 
@@ -51,4 +51,4 @@ An empty context selection does not mean the repository has no searchable memori
 
 ## Verification
 
-Run `node scripts/test-mcp-reads.mjs` from `local-memory/`. The test copies an existing English embedding cache into a disposable data directory and exercises real MCP calls against mem0. It does not use production memories, an LLM or the reranker. Supply the model cache directory as the first argument if it is not in the default location. Add `--compat` to also run the existing MCP and CLI suites against a second disposable store.
+Run `node scripts/test-mcp-reads.mjs` from `local-memory/` to exercise MCP calls in a temporary store with a copy of the local English embedding cache. Supply the cache directory as the first argument if it differs from the default. Run `npm run test:sdk` for the full suite with CLI checks, local reranking and a stub summarizer.

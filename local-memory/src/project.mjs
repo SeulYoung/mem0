@@ -49,7 +49,7 @@ function slugFromRemote(remote) {
  */
 export function resolveProject(explicitRoot) {
   const root = path.resolve(
-    explicitRoot || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || process.cwd(),
+    explicitRoot || process.env.CLAUDE_PROJECT_DIR || process.cwd(),
   );
   const name = path.basename(root) || root;
   const remote = readGitRemote(root);
@@ -58,11 +58,4 @@ export function resolveProject(explicitRoot) {
     slug || `${name.toLowerCase()}-${crypto.createHash("sha1").update(root.toLowerCase()).digest("hex").slice(0, 8)}`,
   );
   return { id, name, root, remote: remote ?? null };
-}
-
-/** Pull the workspace root out of a Cursor hook payload, with env/cwd fallbacks. */
-export function projectFromHookPayload(payload) {
-  const roots = payload?.workspace_roots;
-  const root = Array.isArray(roots) && roots.length > 0 ? roots[0] : undefined;
-  return resolveProject(root);
 }

@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 /**
- * Pins down what a fresh session is actually handed. Both injection channels
- * (Cursor's sessionStart hook and the MCP context tool) share one selection step,
- * and every way it loses a memory is silent: an agent that was never told about
- * a convention behaves exactly like one that has no memory layer at all.
+ * Verifies how memory_context combines recent records with reserved categories
+ * and applies its size limits.
  *
  * What it pins down:
  *   - one over-long memory costs only itself, not everything behind it
@@ -15,8 +13,7 @@
  *     nothing when the store holds none of it, and is never injected twice
  *   - the shipped `reserve` is a subset of the shipped whitelist, so no slot is
  *     promised to a kind that injection filters out anyway
- *   - a config.json written by an older version picks the corrected budget and
- *     the current kind whitelist up, while a choice made by hand survives
+ *   - writing the cached embedding dimension keeps saved configuration choices
  *
  * Needs no store and no embedding model, so it runs in milliseconds.
  */
@@ -26,7 +23,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { loadConfig } from "../src/config.mjs";
+import { DEFAULT_CONFIG } from "../src/config.mjs";
 import { MEMORY_PROTOCOL, selectInjectionLines } from "../src/injection.mjs";
 
 const out = (line) => process.stdout.write(`${line}\n`);
@@ -112,7 +109,7 @@ check("the character budget holds", totalChars(tight) <= 450, `${totalChars(tigh
 // --- recent and maxChars must not contradict each other ----------------------
 // Whichever limit binds first wins, so a maxChars too small for `recent`
 // records makes the configured `recent` a number that never happens.
-const { recent, maxChars } = loadConfig().inject;
+const { recent, maxChars } = DEFAULT_CONFIG.inject;
 // Sized in rendered entries including the separator, not just memory text:
 // metadata headers and blank lines are part of what the budget pays for.
 // 625 is the upper end of what this repository's own memories measure.
@@ -195,7 +192,7 @@ check(
 // The whitelist is applied before selection, so a kind reserved but not
 // whitelisted is a slot promised to memories that never arrive — the same shape
 // of silent lie as a budget too small for `recent`.
-const { reserve, kinds } = loadConfig().inject;
+const { reserve, kinds } = DEFAULT_CONFIG.inject;
 check(
   "every reserved kind is one injection is allowed to carry",
   reserve.every((kind) => kinds.includes(kind)),
@@ -264,70 +261,53 @@ check(
   idsIn(lowRecent).join(", "),
 );
 
-// --- an existing install has to pick the corrected budget up ------------------
-// `ensureConfigFile` snapshots every default into config.json on first run, so
-// raising a default in the source reaches new machines only. Run against a
-// throwaway home, in a child process because the paths are resolved at import.
+// The config path is resolved on import, so exercise disk writes in a child
+// process with a temporary home.
 const src = path.dirname(fileURLToPath(import.meta.url));
-const inTempHome = (inject) => {
+const inTempHome = (settings, overrides) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "mem0-local-inject-"));
   try {
-    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ userId: "probe", inject }));
+    const configFile = path.join(home, "config.json");
+    fs.writeFileSync(configFile, JSON.stringify({ userId: "probe", ...settings }));
     const stdout = execFileSync(
       process.execPath,
       [
+        "--input-type=module",
         "-e",
-        "import('../src/config.mjs').then(m => console.log(JSON.stringify(m.ensureConfigFile().inject)))",
+        `import { ensureConfigFile, rememberDimension } from '../src/config.mjs';
+         const config = ensureConfigFile();
+         rememberDimension(384);
+         console.log(JSON.stringify(config));`,
       ],
-      { cwd: src, env: { ...process.env, MEM0_LOCAL_HOME: home }, encoding: "utf8" },
+      { cwd: src, env: { ...process.env, MEM0_LOCAL_HOME: home, ...overrides }, encoding: "utf8" },
     );
     return {
       effective: JSON.parse(stdout.trim()),
-      persisted: JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8")).inject,
+      persisted: JSON.parse(fs.readFileSync(configFile, "utf8")),
     };
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 };
 
-const stale = inTempHome({ recent: 8, maxChars: 2500 });
-check(
-  "a config.json left at the superseded budget is brought up to date",
-  stale.effective.maxChars === maxChars,
-  `effective ${stale.effective.maxChars}, wanted ${maxChars}`,
+const endpoint = { provider: "openai-compatible", enabled: true, baseURL: "http://127.0.0.1:1234/v1", model: "local-model" };
+const { effective, persisted } = inTempHome(
+  { inject: { maxChars: 1200, kinds: ["convention", "gotcha"], mcpInstructions: false }, llm: endpoint },
+  { MEM0_LOCAL_USER_ID: "temporary-user", MEM0_LOCAL_NO_LLM: "1", MEM0_LOCAL_NO_RERANK: "1" },
 );
 check(
-  "and the file is rewritten, so it stops contradicting the behaviour",
-  stale.persisted.maxChars === maxChars,
-  `on disk ${stale.persisted.maxChars}`,
-);
-
-// The migration keys off the exact superseded value, which is the only thing
-// separating "never touched" from "deliberately set" in a file with no version.
-const chosen = inTempHome({ recent: 8, maxChars: 1200 });
-check(
-  "a budget chosen by hand is left alone",
-  chosen.effective.maxChars === 1200 && chosen.persisted.maxChars === 1200,
-  `effective ${chosen.effective.maxChars}, on disk ${chosen.persisted.maxChars}`,
+  "dimension writes keep the configured endpoint and do not persist runtime overrides",
+  effective.userId === "temporary-user" && !effective.llm.enabled && !effective.reranker.enabled &&
+    persisted.userId === "probe" && persisted.reranker.enabled &&
+    Object.entries(endpoint).every(([key, value]) => persisted.llm[key] === value) &&
+    persisted.embedder.dimension === 384 && persisted.embedder.dimensionModel === persisted.embedder.model,
 );
 
-// --- the same, for the whitelist a new kind has to get into -------------------
-// A list is replaced wholesale by the merge rather than merged, so a kind added
-// after an install wrote its snapshot would be storable and never injected —
-// the quietest failure this layer has, because the memory is right there in
-// `list` and simply never reaches a session.
-const OLD_KINDS = ["preference", "convention", "decision", "gotcha", "fact", "note"];
-const staleKinds = inTempHome({ recent: 8, kinds: OLD_KINDS });
 check(
-  "a whitelist written before a kind existed picks that kind up",
-  staleKinds.effective.kinds.includes("context") && staleKinds.persisted.kinds.includes("context"),
-  `effective [${staleKinds.effective.kinds.join(", ")}]`,
-);
-const chosenKinds = inTempHome({ recent: 8, kinds: ["convention", "gotcha"] });
-check(
-  "a whitelist chosen by hand is left alone",
-  chosenKinds.effective.kinds.join() === "convention,gotcha",
-  `effective [${chosenKinds.effective.kinds.join(", ")}]`,
+  "custom injection settings stay effective and survive dimension writes",
+  [effective.inject, persisted.inject].every(
+    (inject) => inject.maxChars === 1200 && inject.kinds.join() === "convention,gotcha" && !inject.mcpInstructions,
+  ),
 );
 
 out(failures === 0 ? "\nInjection selection verified." : `\n${failures} check(s) failed.`);

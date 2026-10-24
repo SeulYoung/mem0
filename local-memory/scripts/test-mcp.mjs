@@ -1,14 +1,5 @@
 #!/usr/bin/env node
-/**
- * Connects to the local MCP server the same way Cursor does (stdio + real MCP
- * handshake) and exercises every tool. Run after changing the server or its
- * tools.
- *
- * Also covers the two things the server does for hosts that run no hooks at all:
- * serving context on demand, and claiming turns that were
- * left unfinished.
- */
-import fs from "node:fs";
+/** Exercises all tools through a real stdio MCP connection. */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,7 +7,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { MAX_CONFIDENCE_REASON_CHARS } from "../src/memory.mjs";
-import { PATHS } from "../src/paths.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.join(here, "..", "src", "mcp-server.mjs");
@@ -29,8 +19,6 @@ async function connect(env) {
       command: process.execPath,
       args: [serverPath, "--project-dir", projectDir],
       stderr: "inherit",
-      // Inherited by anything the server spawns, which is how the detached
-      // capture worker below is reached.
       // SDK defaults inherit only a small OS allowlist, not MEM0_LOCAL_HOME.
       // Always propagate the test store, including connections with no overrides.
       env: { ...process.env, ...env },
@@ -152,7 +140,7 @@ const before = (await call("memory_list", { limit: 50 })).results.find((record) 
 // The eight characters the injection and the CLI print are all an agent normally
 // has; requiring the full uuid would mean a search before every correction.
 const shortId = added.ids[0].slice(0, 8);
-const CORRECTED = "MCP 自检记忆：本地记忆层放在 local-memory 目录，提示词通过 stdin 交给模型。";
+const CORRECTED = "MCP 自检记忆：本地记忆层放在 local-memory 目录，通过 MCP 提供记忆。";
 
 const verificationStartedAt = Date.now();
 const updated = await call("memory_update", {
@@ -309,41 +297,6 @@ if (!(await call("memory_list", { limit: 50 })).results.some((record) => record.
   throw new Error("clearing the expiry must bring the memory back");
 }
 
-// --- claiming an unfinished turn ---------------------------------------------
-// The hooks that normally claim a parked turn only run in Cursor, so the server
-// claims stale ones too — otherwise a turn abandoned in Cursor would wait for the
-// next Cursor session however long you spend in an ACP host. The model is turned
-// off for this one server: the assertion is that *this* turn reached the store,
-// which means comparing stored text to the prompt verbatim, and a turn this size
-// is worth an extraction now that the reply counts towards `inferMinChars` too.
-const STALE = "MCP 自检记忆：没结束的轮次";
-const staleTurn = path.join(PATHS.turnsDir, "mcp-test-stale.ndjson");
-fs.mkdirSync(PATHS.turnsDir, { recursive: true });
-fs.writeFileSync(
-  staleTurn,
-  `${JSON.stringify({ t: "prompt", text: STALE, projectRoot: projectDir, conversationId: "mcp-test-stale" })}\n` +
-    `${JSON.stringify({ t: "response", text: "这一半会被丢掉，因为回落原文时只存 prompt。" })}\n`,
-);
-const longAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
-fs.utimesSync(staleTurn, longAgo, longAgo);
-
-const claimer = await connect({ MEM0_LOCAL_NO_LLM: "1" });
-await claimer.close();
-show("stale turn claimed at server startup", !fs.existsSync(staleTurn));
-if (fs.existsSync(staleTurn)) {
-  fs.unlinkSync(staleTurn);
-  throw new Error("starting the server left an abandoned turn parked, so its prompt is a memory never taken");
-}
-
-let claimed = null;
-for (let attempt = 0; attempt < 20 && !claimed; attempt += 1) {
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  claimed = (await call("memory_list", { limit: 50 })).results.find((record) => record.text === STALE);
-}
-show("and written by the detached worker", claimed);
-if (!claimed) throw new Error("the claimed turn never reached the store");
-await call("memory_delete", { id: claimed.id });
-
 // Deliberately pure CJK: this is the one query shape mem0's keyword index and
 // entity extractors cannot see at all, so the tool has to hand back a warning
 // rather than an ordering that looks earned. The English form of the same
@@ -361,7 +314,7 @@ if (reachable.warning) throw new Error(`an English query was warned about: ${rea
 // The fixture is the control, and by now it is a `decision`: the memory_update
 // case above stored it as one. Filtering for the kind it was *added* as finds
 // nothing, correctly, which is the shape this assertion had to be talked out of.
-const GLOSS = "the local memory layer lives in the local-memory directory and prompts reach the model over stdin";
+const GLOSS = "the local memory layer lives in the local-memory directory and memories are available through MCP";
 const sameKind = await call("memory_search", { query: GLOSS, kind: "decision", topK: 5 });
 show("memory_search kind=decision", sameKind);
 const strayKind = (sameKind.results ?? []).find((record) => record.kind !== "decision");

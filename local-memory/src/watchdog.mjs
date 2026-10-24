@@ -8,12 +8,8 @@
  * the server itself*, exactly the way the IDE would, and sees whether it comes
  * up. No user activity required, and no false alarm from a day off.
  *
- * The subtlety is which node to start it with. The failure we are hunting is an
- * IDE or agent upgrade swapping the runtime underneath a native module, so the
- * check is worthless unless it runs under the same runtime the IDE will use.
- * We therefore probe every JetBrains-bundled agent runtime we can find — which
- * also means a broken upgrade is caught as soon as the IDE ships it, before you
- * open the first chat of the day.
+ * Codex resolves its own effective MCP configuration. Probe only that launch
+ * command, arguments, environment and working directory.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -24,7 +20,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { loadConfig } from "./config.mjs";
-import { CURSOR_MCP_FILE, SERVER_KEY, hostFromExecPath, readHeartbeat, readJson, writeJsonAtomic } from "./health.mjs";
+import { SERVER_KEY, codexServerProblem, readCodexServer, readHeartbeat, readJson, writeJsonAtomic } from "./health.mjs";
 import { notify } from "./notify.mjs";
 import { PATHS, log } from "./paths.mjs";
 
@@ -32,71 +28,28 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(here, "mcp-server.mjs");
 const REPO_ROOT = path.resolve(here, "..");
 
-const readdirSafe = (dir) => {
-  try {
-    return fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-};
-
-const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
-
-/**
- * …/JetBrains/CLion2026.2/acp-agents/cursor/2026.07.23/dist-package/node.exe
- *
- * Only the newest version of each agent is probed: older ones stay on disk
- * after an upgrade and will never be launched again, so failing them would be
- * noise you learn to ignore.
- */
-function bundledAgentRuntimes() {
-  if (process.platform !== "win32") return [];
-  const base = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "JetBrains");
-  const found = [];
-  for (const ide of readdirSafe(base)) {
-    const agentsDir = path.join(base, ide, "acp-agents");
-    for (const agent of readdirSafe(agentsDir)) {
-      const newest = readdirSafe(path.join(agentsDir, agent)).sort().at(-1);
-      if (!newest) continue;
-      const executable = path.join(agentsDir, agent, newest, "dist-package", "node.exe");
-      if (fs.existsSync(executable)) found.push(executable);
-    }
-  }
-  return found;
-}
-
-function runtimesToCheck() {
-  const list = [];
-  const add = (executable) => {
-    if (!executable || !fs.existsSync(executable)) return;
-    if (list.some((existing) => samePath(existing, executable))) return;
-    list.push(executable);
-  };
-
-  // The runtime that served the last real session comes first: if it has since
-  // disappeared, that is the upgrade case, and the bundled scan below finds its
-  // replacement.
-  add(readHeartbeat()?.node);
-  for (const executable of bundledAgentRuntimes()) add(executable);
-  add(process.execPath);
-  return list;
-}
-
 /**
  * Start the server the way the IDE does and complete a real MCP handshake.
  * Stderr goes to a file rather than a pipe because the interesting output — a
  * native module refusing to load — arrives before the transport hands us the
  * stream.
  */
-export async function probeRuntime(executable, { projectDir = REPO_ROOT, timeoutMs = 90000 } = {}) {
+export async function probeRuntime(executable, {
+  projectDir = REPO_ROOT,
+  timeoutMs = 90000,
+  args = [SERVER_PATH, "--project-dir", projectDir],
+  cwd = projectDir,
+  env = {},
+} = {}) {
   const started = Date.now();
   const stderrFile = path.join(os.tmpdir(), `mem0-probe-${process.pid}-${Date.now()}.log`);
   const stderrFd = fs.openSync(stderrFile, "w");
   const client = new Client({ name: "mem0-local-watchdog", version: "0.1.0" });
   const transport = new StdioClientTransport({
     command: executable,
-    args: [SERVER_PATH, "--project-dir", projectDir],
-    env: { ...process.env, MEM0_LOCAL_PROBE: "1", MEM0_TELEMETRY: "false" },
+    args,
+    cwd,
+    env: { ...process.env, ...env, MEM0_LOCAL_PROBE: "1", MEM0_TELEMETRY: "false" },
     stderr: stderrFd,
   });
 
@@ -117,18 +70,24 @@ export async function probeRuntime(executable, { projectDir = REPO_ROOT, timeout
 
   let timer;
   try {
-    await Promise.race([
-      client.connect(transport),
+    if (path.isAbsolute(executable) && !fs.existsSync(executable)) throw new Error(`launcher not found: ${executable}`);
+    return await Promise.race([
+      (async () => {
+        await client.connect(transport);
+        const tools = (await client.listTools()).tools.map((tool) => tool.name);
+        if (!tools.includes("memory_search")) throw new Error("handshake succeeded but memory_search is missing");
+        const instructions = client.getInstructions() ?? "";
+        // Guidance may be disabled. A real read checks storage in that case too.
+        if (!instructions.includes("NOT WORKING")) {
+          const stats = await client.callTool({ name: "memory_stats", arguments: {} });
+          if (stats.isError) throw new Error("memory_stats cannot read the memory store");
+        }
+        return { ok: true, ms: Date.now() - started, tools: tools.length, instructions };
+      })(),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`no handshake within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+        timer = setTimeout(() => reject(new Error(`probe did not finish within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
       }),
     ]);
-
-    const tools = (await client.listTools()).tools.map((tool) => tool.name);
-    if (!tools.includes("memory_search")) throw new Error(`handshake succeeded but memory_search is missing`);
-
-    const instructions = client.getInstructions() ?? "";
-    return { ok: true, ms: Date.now() - started, tools: tools.length, instructions };
   } catch (error) {
     const detail = readStderr();
     return { ok: false, ms: Date.now() - started, error: detail ? `${error.message} | ${detail}` : error.message };
@@ -154,8 +113,8 @@ export function isSilenced(previous, signature, repeatHours, now = Date.now()) {
 function alertText(problems) {
   const body = problems.slice(0, 2).map((problem) => problem.message);
   if (problems.length > 2) body.push(`(and ${problems.length - 2} more)`);
-  body.push("Nothing is being remembered right now. Run: npm run doctor");
-  return { title: "mem0-local memory is down", body: body.join("\n") };
+  body.push(`Run: node "${path.join(here, "cli.mjs")}" doctor`);
+  return { title: "mem0-local health check failed", body: body.join("\n") };
 }
 
 /**
@@ -163,7 +122,7 @@ function alertText(problems) {
  * side effect, suppressed while the same problem keeps repeating so that a
  * broken week does not train you to dismiss the popup.
  */
-export async function runWatchdog({ notifications = true, verbose = false } = {}) {
+export async function runWatchdog({ notifications = true, verbose = false, readServer = readCodexServer } = {}) {
   const config = loadConfig();
   const report = (message) => {
     log("watchdog", message);
@@ -179,20 +138,21 @@ export async function runWatchdog({ notifications = true, verbose = false } = {}
   const checked = [];
 
   try {
-    if (!readJson(CURSOR_MCP_FILE)?.mcpServers?.[SERVER_KEY]) {
-      problems.push({
-        key: "wiring",
-        message: `~/.cursor/mcp.json no longer registers "${SERVER_KEY}", so no IDE will start the memory server`,
-      });
-    }
-
     const heartbeat = readHeartbeat();
     const projectDir = heartbeat?.root && fs.existsSync(heartbeat.root) ? heartbeat.root : REPO_ROOT;
-
-    for (const executable of runtimesToCheck()) {
-      const label = hostFromExecPath(executable);
+    const server = readServer({ projectDir, command: config.watchdog?.codexCommand });
+    const wiringProblem = codexServerProblem(server);
+    if (wiringProblem) {
+      problems.push({ key: "wiring:codex", message: wiringProblem });
+    } else {
+      const label = `Codex / ${SERVER_KEY}`;
+      const transport = server.transport;
+      const executable = transport.command;
       const result = await probeRuntime(executable, {
         projectDir,
+        args: transport.args ?? [],
+        cwd: transport.cwd ?? projectDir,
+        env: transport.env ?? {},
         timeoutMs: config.watchdog?.probeTimeoutMs ?? 90000,
       });
       // Instructions contain guidance (or a startup failure); keep the verdict
@@ -200,6 +160,7 @@ export async function runWatchdog({ notifications = true, verbose = false } = {}
       checked.push({
         runtime: label,
         executable,
+        cwd: transport.cwd ?? projectDir,
         ok: result.ok,
         ms: result.ms,
         ...(result.ok ? { tools: result.tools, guidance: result.instructions.length > 0 } : { error: result.error }),
@@ -208,18 +169,14 @@ export async function runWatchdog({ notifications = true, verbose = false } = {}
 
       if (!result.ok) {
         problems.push({ key: `runtime:${label}`, message: `${label} cannot start the memory server: ${result.error}` });
-        continue;
-      }
-      // The server starts, but told the model it cannot read the store — the
-      // degraded case that layer 2 writes into its own instructions.
-      if (result.instructions.includes("NOT WORKING")) {
+      } else if (result.instructions.includes("NOT WORKING")) {
         problems.push({ key: `store:${label}`, message: `${label} starts the server but cannot read the memory store` });
       }
     }
   } catch (error) {
     // A watchdog that dies quietly is worse than no watchdog, so its own
     // failure is a reportable problem like any other.
-      problems.push({ key: "watchdog", message: `the watchdog itself failed: ${error.message}` });
+    problems.push({ key: "watchdog", message: `the Codex watchdog failed: ${error.message}` });
   }
 
   const previous = readJson(PATHS.watchdogFile) ?? {};

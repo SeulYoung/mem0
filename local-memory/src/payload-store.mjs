@@ -13,8 +13,7 @@
  *
  * So the rule is narrow rather than absent: this module only ever rewrites the
  * scoping keys of rows mem0 wrote, never creates a memory, never touches the
- * vectors, and never runs during normal operation — only from the maintenance
- * scripts, on demand, after a backup.
+ * vectors, and backs up each changed database when rekey-project.mjs runs.
  *
  * What it relies on about mem0's storage (all verified against mem0ai 3.1.6's
  * `MemoryVectorStore`, and all of it visible in the first 200 lines of that
@@ -27,12 +26,11 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
 
 import { PATHS } from "./paths.mjs";
 
-export const VECTOR_DB = PATHS.vectorDb;
-export const ENTITY_DB = PATHS.vectorDb.replace(/\.db$/, "_entities.db");
+const VECTOR_DB = PATHS.vectorDb;
+const ENTITY_DB = PATHS.vectorDb.replace(/\.db$/, "_entities.db");
 
 /**
  * Copy the file aside before rewriting it. Cheap insurance for a store measured
@@ -43,7 +41,7 @@ export const ENTITY_DB = PATHS.vectorDb.replace(/\.db$/, "_entities.db");
  * committed rows may live only in the sidecar `-wal` file; copying the database
  * on its own would silently back up a state that is missing them.
  */
-export function backup(file, db) {
+function backup(file, db) {
   if (!fs.existsSync(file)) return null;
   try {
     db?.pragma("wal_checkpoint(TRUNCATE)");
@@ -61,10 +59,10 @@ async function openDb(file) {
   const { default: Database } = await import("better-sqlite3");
   const db = new Database(file);
   // WAL is how the rest of this layer opens these files; matching it keeps a
-  // maintenance run from blocking a live Cursor window for the whole migration.
+  // maintenance run from blocking a live MCP session for the whole rekey.
   db.pragma("journal_mode = WAL");
   // A live MCP server may hold the write lock for the length of one call. Wait
-  // for it rather than failing the migration half way through.
+  // for it rather than failing the rekey half way through.
   db.pragma("busy_timeout = 5000");
   return db;
 }
@@ -75,7 +73,7 @@ async function openDb(file) {
  * them means the caller can decide what to write after seeing everything —
  * which is what splitting an entity across repositories needs.
  */
-export async function readRows(file) {
+async function readRows(file) {
   if (!fs.existsSync(file)) return { rows: [], db: null };
   const db = await openDb(file);
   const rows = db
@@ -85,44 +83,33 @@ export async function readRows(file) {
   return { rows, db };
 }
 
-/** Apply payload rewrites, inserts and deletes in one transaction. */
-export function writeRows(db, { updated = [], inserted = [], deleted = [] }) {
+/** Apply payload rewrites and inserts in one transaction. */
+function writeRows(db, { updated, inserted = [] }) {
   const update = db.prepare("UPDATE vectors SET payload = ? WHERE id = ?");
   const insert = db.prepare("INSERT OR REPLACE INTO vectors (id, vector, payload) VALUES (?, ?, ?)");
-  const remove = db.prepare("DELETE FROM vectors WHERE id = ?");
   const run = db.transaction(() => {
     for (const row of updated) update.run(JSON.stringify(row.payload), row.id);
     for (const row of inserted) insert.run(row.id, row.vector, JSON.stringify(row.payload));
-    for (const id of deleted) remove.run(id);
   });
   run();
-}
-
-/** For messages that name the file being rewritten. */
-export function describe(file) {
-  return `${path.basename(file)}${fs.existsSync(file) ? "" : " (missing)"}`;
 }
 
 /**
  * How many memories sit under each repository id, straight from the payloads.
  *
  * The only view that shows the ids rather than the names: `list` and `stats`
- * both print the repository *name*, which is the folder name and identical in
- * every clone. `legacy` marks a row still scoped the old way, by a `project`
- * metadata key mem0 knows nothing about — invisible to every ordinary read.
+ * both print the repository's folder name.
  */
 export async function inventory() {
   const { rows, db } = await readRows(VECTOR_DB);
   const counts = new Map();
   for (const { payload } of rows) {
-    const legacy = !payload.agent_id;
-    const id = payload.agent_id ?? payload.project ?? "(unscoped)";
-    const seen = counts.get(id) ?? { id, count: 0, name: null, legacy };
+    const id = payload.agent_id ?? "(unscoped)";
+    const seen = counts.get(id) ?? { count: 0, name: null };
     counts.set(id, {
       id,
       count: seen.count + 1,
       name: seen.name ?? payload.project_name ?? null,
-      legacy: seen.legacy || legacy,
     });
   }
   db?.close();
@@ -131,10 +118,6 @@ export async function inventory() {
 
 /**
  * Re-scope memories, and keep the entity index consistent with the result.
- *
- * `decide(payload)` returns the repository id a memory should belong to, or null
- * to leave it alone; both callers (the one-off migration and re-keying after a
- * remote change) differ only in that function.
  *
  * The entity index is the half that is easy to forget and impossible to ignore:
  * mem0 scopes its entity lookups by `agent_id` too, so an entity row left
@@ -145,32 +128,27 @@ export async function inventory() {
  * only carry one `agent_id`. Splitting reuses the stored vector, so no embedding
  * model is needed and the result is identical to what mem0 would have written.
  */
-export async function retag({ decide, apply }) {
+export async function retag({ fromId, toId, apply }) {
   const report = {
-    memories: { scanned: 0, changed: 0, byTarget: {}, untouched: 0 },
-    entities: { scanned: 0, tagged: 0, split: 0, orphaned: 0 },
+    memories: { changed: 0 },
+    entities: { tagged: 0, split: 0 },
     backups: [],
   };
 
   const { rows: memoryRows, db: memoryDb } = await readRows(VECTOR_DB);
-  report.memories.scanned = memoryRows.length;
   const changed = [];
   /** Final owner of every memory, whether or not this run moved it. */
   const ownerOf = new Map();
   for (const row of memoryRows) {
-    const target = decide(row.payload);
-    if (target && target !== row.payload.agent_id) {
-      row.payload.agent_id = target;
+    if (row.payload.agent_id === fromId) {
+      row.payload.agent_id = toId;
       changed.push(row);
-      report.memories.byTarget[target] = (report.memories.byTarget[target] ?? 0) + 1;
     }
     if (row.payload.agent_id) ownerOf.set(row.id, row.payload.agent_id);
   }
   report.memories.changed = changed.length;
-  report.memories.untouched = memoryRows.length - changed.length;
 
   const { rows: entityRows, db: entityDb } = await readRows(ENTITY_DB);
-  report.entities.scanned = entityRows.length;
   const entityUpdates = [];
   const entityInserts = [];
   for (const row of entityRows) {
@@ -182,13 +160,7 @@ export async function retag({ decide, apply }) {
       if (!groups.has(owner)) groups.set(owner, []);
       groups.get(owner).push(memoryId);
     }
-    // Nothing to go on: the memories it linked are gone, or never got tagged.
-    // Left as it is — an entity row mem0 cannot match is inert, and deleting
-    // rows is not this function's business.
-    if (groups.size === 0) {
-      report.entities.orphaned += 1;
-      continue;
-    }
+    if (groups.size === 0) continue;
     const [first, ...rest] = [...groups];
     if (row.payload.agent_id !== first[0] || linked.length !== first[1].length) {
       row.payload.agent_id = first[0];
@@ -206,7 +178,7 @@ export async function retag({ decide, apply }) {
     }
   }
 
-  if (apply && (changed.length > 0 || entityUpdates.length > 0 || entityInserts.length > 0)) {
+  if (apply) {
     if (changed.length > 0) {
       report.backups.push(backup(VECTOR_DB, memoryDb));
       writeRows(memoryDb, { updated: changed });

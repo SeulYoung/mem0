@@ -6,26 +6,74 @@
  * quietest: when the MCP server cannot start, the model just behaves like a
  * model with no memory, which from the outside is indistinguishable from one
  * that searched and found nothing. And the thing most likely to break it is not
- * our code but the runtime beneath it — a JetBrains IDE launches the server
- * with the node it ships, under a path that carries both the IDE and the agent
- * version, while `better-sqlite3` is a native addon compiled for exactly one
- * node ABI.
+ * our code but the runtime beneath it: `better-sqlite3` is a native addon
+ * compiled for exactly one node ABI. Codex's configured launcher determines
+ * that runtime; unused IDE installations do not.
  *
  * So we record what the environment looked like the last time memory demonstrably
  * worked, and compare against it.
  */
-import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { PATHS, ensureDirs } from "./paths.mjs";
 
-export const CURSOR_MCP_FILE = path.join(os.homedir(), ".cursor", "mcp.json");
 export const SERVER_KEY = "mem0-local";
 /** Names of the Windows scheduled tasks, shared by the installers and `doctor`. */
 export const WATCHDOG_TASK = "mem0-local watchdog";
 export const SWEEP_TASK = "mem0-local sweep";
+
+/** Stable Windows launchers survive upgrades and do not require the IDE's PATH. */
+export function resolveCodexCommand(command = null) {
+  if (command) return command;
+  if (process.platform !== "win32") return "codex";
+  const local = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+  const candidates = [
+    path.join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe"),
+    path.join(os.homedir(), ".codex", "packages", "standalone", "current", "bin", "codex.exe"),
+  ];
+  return candidates.find((file) => fs.existsSync(file)) ?? "codex.exe";
+}
+
+/** Let Codex resolve TOML, project overrides and CODEX_HOME; never log credentials. */
+export function readCodexServer({ projectDir, command = null, run = spawnSync } = {}) {
+  const executable = resolveCodexCommand(command);
+  const result = run(executable, ["mcp", "list", "--json"], {
+    cwd: projectDir,
+    encoding: "utf8",
+    timeout: 15000,
+    windowsHide: true,
+    maxBuffer: 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) {
+    const reason = result.error?.code ?? `exit ${result.status}`;
+    throw new Error(`cannot read Codex MCP configuration (${reason}); check "${executable}" mcp list --json or watchdog.codexCommand`);
+  }
+  let servers;
+  try {
+    servers = JSON.parse(result.stdout);
+  } catch {
+    throw new Error("Codex mcp list --json returned invalid JSON");
+  }
+  if (!Array.isArray(servers)) throw new Error("Codex mcp list --json did not return a server list");
+  return servers.find((server) => server?.name === SERVER_KEY) ?? null;
+}
+
+export function codexServerProblem(server) {
+  if (!server) return `Codex does not register "${SERVER_KEY}"`;
+  if (server.enabled === false) return `Codex has disabled "${SERVER_KEY}"`;
+  const transport = server.transport;
+  if (transport?.type !== "stdio") return `Codex "${SERVER_KEY}" must use a local STDIO transport`;
+  if (transport.experimental_environment === "remote" || transport.env_vars?.some((item) => item?.source === "remote")) {
+    return `Codex "${SERVER_KEY}" must run locally, not in a remote executor`;
+  }
+  if (typeof transport.command !== "string" || !transport.command.trim()) return `Codex "${SERVER_KEY}" has no launcher command`;
+  if (server.disabled_tools?.includes("memory_search")) return "Codex memory_search is disabled";
+  if (server.enabled_tools && !server.enabled_tools.includes("memory_search")) return "Codex memory_search is missing from enabled_tools";
+  return null;
+}
 
 export function readJson(file, fallback = null) {
   try {
@@ -45,7 +93,7 @@ export function writeJsonAtomic(file, data) {
 
 /**
  * The bundled agent runtimes live at a path that spells out who owns them:
- *   …/JetBrains/CLion2026.2/acp-agents/cursor/2026.07.23/dist-package/node.exe
+ *   …/JetBrains/CLion/acp-agents/agent/version/dist-package/node.exe
  * Reading the versions off the path is what lets us name the culprit in an
  * alert instead of printing an opaque executable path.
  */
@@ -53,20 +101,11 @@ export function hostFromExecPath(execPath) {
   const parts = execPath.split(/[\\/]/);
   const acp = parts.indexOf("acp-agents");
   if (acp > 0 && parts.length > acp + 2) return `${parts[acp - 1]} / ${parts[acp + 1]} ${parts[acp + 2]}`;
-  const standalone = parts.indexOf("cursor-agent");
-  if (standalone >= 0 && parts.length > standalone + 2) return `cursor-agent ${parts[standalone + 2]}`;
   return "system node";
 }
 
-/** Hash our own entry only: another server being added is not our business. */
-function mcpEntryHash(file = CURSOR_MCP_FILE) {
-  const entry = readJson(file)?.mcpServers?.[SERVER_KEY];
-  if (!entry) return "absent";
-  return crypto.createHash("sha1").update(JSON.stringify(entry)).digest("hex").slice(0, 12);
-}
-
 /** Everything that, when it changes, can silently break the memory layer. */
-export function fingerprint({ mcpFile = CURSOR_MCP_FILE } = {}) {
+export function fingerprint() {
   return {
     node: process.execPath,
     nodeVersion: process.version,
@@ -77,7 +116,6 @@ export function fingerprint({ mcpFile = CURSOR_MCP_FILE } = {}) {
      */
     abi: process.versions.modules,
     host: hostFromExecPath(process.execPath),
-    mcpEntry: mcpEntryHash(mcpFile),
   };
 }
 
@@ -85,7 +123,6 @@ const LABELS = {
   nodeVersion: "node",
   abi: "node ABI",
   host: "agent runtime",
-  mcpEntry: "cursor mcp.json entry",
   node: "node executable",
 };
 
@@ -98,7 +135,7 @@ const LABELS = {
 export function describeChanges(previous, current) {
   if (!previous) return [];
   const changes = [];
-  for (const key of ["nodeVersion", "abi", "host", "mcpEntry"]) {
+  for (const key of ["nodeVersion", "abi", "host"]) {
     if (previous[key] !== undefined && previous[key] !== current[key]) {
       changes.push(`${LABELS[key]}: ${previous[key]} -> ${current[key]}`);
     }

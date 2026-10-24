@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Small maintenance CLI for the local memory store — inspect, add, search and
- * prune without going through Cursor.
+ * prune from the terminal.
  *
  *   node src/cli.mjs doctor
  *   node src/cli.mjs add "..." [--kind preference] [--evidence verified] [--reason "..."] [--force]
@@ -12,20 +12,21 @@
  *   node src/cli.mjs update <id> ["new text"] [--evidence verified] [--reason "..."]
  *   node src/cli.mjs history <id>
  *   node src/cli.mjs delete <id>
- *   node src/cli.mjs prune --kind prompt --days 30 [--yes]
+ *   node src/cli.mjs prune --kind <kind> --days 30 [--yes]
  *   node src/cli.mjs prune --expired [--days 30] [--yes]
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import { ensureConfigFile, loadConfig } from "./config.mjs";
 import {
   SWEEP_TASK,
   WATCHDOG_TASK,
+  codexServerProblem,
   describeChanges,
   fingerprint,
   formatAge,
+  readCodexServer,
   readHeartbeat,
   readJson,
   readToolFailure,
@@ -207,25 +208,15 @@ async function doctor() {
   out(`current project     ${project.name} -> ${project.id}`);
 
   // Probe the model for real: the cached dimension would hide a broken embedder.
-  const { embedder, llm } = await openMemory();
+  const { embedder } = await openMemory();
   const started = Date.now();
   const vector = await embedder.embedQuery("doctor probe 健康检查");
   out(`embedding dimension ${vector.length} (live probe took ${Date.now() - started}ms)`);
 
-  if (!config.llm?.enabled) {
-    out("summarisation model disabled — memories are stored verbatim, fully offline");
-  } else if (!llm) {
-    out(`summarisation model ${config.llm.provider} / ${config.llm.model} via ${config.llm.baseURL ?? "default endpoint"}`);
+  if (config.llm.enabled) {
+    out(`summarisation model ${config.llm.model} via ${config.llm.baseURL ?? "default OpenAI endpoint"}`);
   } else {
-    out(`summarisation model ${llm.info.model} via ${llm.info.resolution} (${llm.info.executable})`);
-    out(`model credentials   ${llm.info.apiKey === "configured" ? "config apiKey" : "whoever the Cursor CLI is logged in as"}`);
-    try {
-      const probe = await llm.probe();
-      out(`model live probe    ${probe.ok ? "ok" : `unexpected reply: ${probe.reply}`} (${probe.ms}ms)`);
-    } catch (error) {
-      out(`model live probe    FAILED: ${error.message}`);
-      out("                    captures still work — they fall back to storing the text verbatim");
-    }
+    out("summarisation model disabled — memories are stored verbatim");
   }
 
   const stats = await statsMemories();
@@ -247,67 +238,19 @@ async function doctor() {
   }
   out(`expired memories    ${expired}`);
 
-  const channels = config.inject.enabled
-    ? [
-        config.inject.hookContext === false ? null : "sessionStart hook",
-        config.inject.mcpInstructions === false ? null : "mcp guidance (context on demand)",
-      ].filter(Boolean)
-    : [];
-  out(`session injection   ${channels.length > 0 ? channels.join(" + ") : "off"}`);
+  const guidance = config.inject.enabled && config.inject.mcpInstructions !== false;
+  out(`codex guidance      ${guidance ? "MCP guidance (context on demand)" : "off"}`);
 
-  const cursorDir = path.join(os.homedir(), ".cursor");
-  for (const [label, file, needle] of [
-    ["cursor mcp.json", path.join(cursorDir, "mcp.json"), "mem0-local"],
-    ["cursor hooks.json", path.join(cursorDir, "hooks.json"), "local-memory/src/hooks"],
-  ]) {
-    let state = "missing — run: npm run install-cursor";
-    try {
-      state = fs.readFileSync(file, "utf8").includes(needle) ? "wired up" : "present but not wired — run: npm run install-cursor";
-    } catch {
-      // keep default
-    }
-    out(`${label.padEnd(20)}${state}`);
+  try {
+    const server = readCodexServer({ projectDir: project.root, command: config.watchdog?.codexCommand });
+    out(`codex MCP           ${codexServerProblem(server) ?? `enabled via ${server.transport.command}`}`);
+  } catch (error) {
+    out(`codex MCP           FAILED: ${error.message}`);
   }
 
-  const failed = fs.existsSync(PATHS.queueDir)
-    ? fs.readdirSync(PATHS.queueDir).filter((name) => name.endsWith(".failed"))
-    : [];
-  out(`failed captures     ${failed.length === 0 ? "none" : `${failed.length} in ${PATHS.queueDir}`}`);
-
-  // A turn parked here is a prompt that has not been recorded yet. One or two is
-  // normal (a conversation with a reply still coming); a pile means `stop` is not
-  // firing, and every one of them is a memory not taken.
-  if (config.capture?.includeResponse !== false) {
-    const parked = fs.existsSync(PATHS.turnsDir)
-      ? fs.readdirSync(PATHS.turnsDir).filter((name) => name.endsWith(".ndjson"))
-      : [];
-    const timeout = config.capture?.turnTimeoutMinutes ?? 120;
-    const stale = parked.filter((name) => {
-      try {
-        return Date.now() - fs.statSync(path.join(PATHS.turnsDir, name)).mtimeMs > timeout * 60 * 1000;
-      } catch {
-        return false;
-      }
-    });
-    let state = parked.length === 0 ? "none" : `${parked.length} in flight`;
-    if (stale.length > 0) state += `, ${stale.length} past the ${timeout}-minute timeout`;
-    out(`turns awaiting end  ${state}`);
-  }
-
-  reportHealth();
-  out(`log file            ${PATHS.logFile}`);
-}
-
-/** Is the task still registered? An uninstalled unattended job is silent by definition. */
-function taskState(name, installer) {
-  if (process.platform !== "win32") return "only installable on Windows";
-  return taskRegistered(name) ? "registered" : `not installed — run: npm run ${installer}`;
-}
-
-function reportHealth() {
   const heartbeat = readHeartbeat();
   if (!heartbeat) {
-    out("last session        never — no MCP session has started since health tracking was added");
+    out("last session        no MCP heartbeat recorded");
   } else {
     const store = heartbeat.store === "ok" ? "store ok" : `store ${heartbeat.store}`;
     out(`last session        ${formatAge(heartbeat.at)}  ${heartbeat.project}  ${store}`);
@@ -339,15 +282,18 @@ function reportHealth() {
 }
 
 /**
- * Two modes, and `--days` counts from a different event in each: for captured
- * prompts from when they were stored, for expired memories from their expiry
+ * Two modes, and `--days` counts from a different event in each: for a
+ * category from when memories were stored, for expired memories from their expiry
  * date. Only the expired mode runs unattended, from the monthly sweep task.
  */
 async function prune() {
   const expiredMode = Boolean(flag("expired", false));
   const grace = loadConfig().prune?.expiredGraceDays ?? 30;
   const days = Number(flag("days", expiredMode ? grace : 30));
-  const kind = flag("kind", "prompt");
+  const kind = flag("kind");
+  if (!expiredMode && !KINDS.includes(kind)) {
+    throw new Error(`Use --expired or specify --kind with one of: ${KINDS.join(", ")}.`);
+  }
 
   let doomed;
   let what;
@@ -553,7 +499,7 @@ switch (command) {
       [
         "Local memory CLI",
         "",
-        "  doctor                          health check of store, embedder, model and Cursor wiring",
+        "  doctor                          health check of store, embedder, model and Codex wiring",
         '  add "text" [--kind k] [--evidence level] [--reason text] [--verified-at ISO] [--infer] [--expires YYYY-MM-DD] [--force]',
         "                                  store a memory (--infer distils it through the model,",
         "                                  --force stores it despite a near-identical existing one)",
@@ -570,10 +516,10 @@ switch (command) {
         "  history <id>                    every change mem0 recorded for one memory, newest first,",
         "                                  including the text an update replaced",
         "  delete <id>                     delete one memory owned by this repository",
-        "  prune [--kind prompt] [--days 30] [--yes]   drop captured prompts older than --days",
+        "  prune --kind <kind> [--days 30] [--yes]     drop old memories of this kind",
         "  prune --expired [--days 30] [--yes]         drop memories expired for that many days",
         "                                  without --yes both prune modes only list what they would delete",
-        "  watch [--no-notify]             start the memory server under every IDE runtime and alert if it fails",
+        "  watch [--no-notify]             probe Codex's configured memory server and alert if it fails",
         "  config                          print the effective configuration",
       ].join("\n"),
     );

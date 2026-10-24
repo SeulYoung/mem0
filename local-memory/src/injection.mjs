@@ -2,7 +2,7 @@
  * What a fresh session should be told: the memories this repository has
  * accumulated, plus how to keep using the memory tools.
  *
- * The hook and memory_context tool share this renderer. MCP instructions carry
+ * The memory_context tool returns this selection. MCP instructions carry
  * only the short entry guidance: hosts may prepend it to every tool description.
  */
 import { listMemories } from "./memory.mjs";
@@ -24,7 +24,7 @@ export const MEMORY_PROTOCOL = [
   //
   // Task retrieval must reach facts and gotchas too. Keep a separate convention
   // search when operating on a repository: task similarity alone can bury old
-  // rules. ACP hosts have no per-turn hooks, so the agent must issue these calls.
+  // rules. The assistant issues these calls when it needs relevant context.
   '- This selection is partial. Search the current task with memory_search without kind; for repository operations also check kind: "convention". These searches can run in parallel. Use kind: "decision" for design reasons; search again for unchecked conventions or references to past work.',
   '- kind is strict, with no automatic fallback. If results do not answer the question, change one factor: split the question, add an identifier, omit kind or raise topK. Nonempty results do not prove relevance.',
   // mem0's own rules, restated because the default write path is verbatim and
@@ -111,7 +111,7 @@ export function selectInjectionLines(records, { recent, maxChars, reserve = [] }
 
 /**
  * Listing needs no embedding call once the dimension is cached, which keeps
- * this cheap enough for session hooks and explicit context reads.
+ * explicit context reads lightweight.
  */
 export async function buildInjectionText({ project, config }) {
   const allowed = new Set(config.inject.kinds ?? []);
@@ -138,7 +138,5 @@ export async function buildInjectionText({ project, config }) {
 
   if (config.inject.includeProtocol) lines.push(MEMORY_PROTOCOL);
 
-  // The count both callers log is what the session actually received, not how
-  // many records were eligible.
-  return { text: lines.join("\n"), count: body.length };
+  return lines.join("\n");
 }

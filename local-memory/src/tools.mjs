@@ -71,7 +71,7 @@ export function memoryTools(config) {
     {
       name: "memory_search",
       description:
-        "Search stored memories for the current task or past work. Returns full text and metadata; reuse recent results before edits. Verify claims against current evidence. If unhelpful, change one factor: split the query, add an identifier, omit kind or raise topK.",
+        "Search stored memories for the current task or past work. Returns full text and metadata; reuse recent results before edits. Verify claims against current evidence. If unhelpful, split the query, add a known identifier or file path, omit kind or raise topK. When a hit refers to a source, read that source for exact values such as run IDs.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -188,7 +188,7 @@ export function memoryTools(config) {
     {
       name: "memory_list",
       description:
-        "List the most recently stored memories, newest first. Useful for reviewing or cleaning up what was captured.",
+        "List the most recently stored memories, newest first. Useful for reviewing or cleaning up stored memories.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,

@@ -39,23 +39,8 @@ const DOCS = [
   },
   {
     tag: "isolation",
-    zh: "跨仓库记忆隔离：记忆本体靠 metadata 的 project 过滤，抽取上下文则靠每个仓库一个历史库文件。因为 mem0 的 historyStore.getLastMessages 只按 user_id 作用域、拿不到 metadata，否则别的仓库的 prompt 会串进本仓库的抽取上下文。",
-    en: "Cross-repository isolation: memories are scoped by the project metadata filter, and extraction context by one history database per repository, because mem0's historyStore.getLastMessages is scoped only by user_id and cannot see metadata, so another repository's prompts would leak into this repository's extraction context.",
-  },
-  {
-    tag: "cursor-cli",
-    zh: "记忆的总结模型走 Cursor CLI（cursor-agent --print --output-format json），而不是 OpenAI 兼容端点——Cursor 的 API key 并没有可用的 chat completions 接口。默认模型是 claude-sonnet-5-low。",
-    en: "The summarisation model runs through the Cursor CLI (cursor-agent --print --output-format json) rather than an OpenAI-compatible endpoint, because Cursor's API key has no usable chat completions endpoint; the default model is claude-sonnet-5-low.",
-  },
-  {
-    tag: "prompt-size",
-    zh: "mem0 的事实抽取 prompt 约 34k 字符，超过 Windows 命令行长度上限，所以长 prompt 必须写进临时文件、让 cursor-agent 去读那个文件，不能直接作为命令行参数传。",
-    en: "mem0's fact-extraction prompt is around 34k characters, past the Windows command-line limit, so a long prompt has to be written to a temporary file for cursor-agent to read instead of being passed as an argument.",
-  },
-  {
-    tag: "recursion",
-    zh: "用于总结的 cursor-agent 会继承用户的 Cursor 配置，可能反过来触发 MCP 与 hooks 造成递归和配额消耗。防线有两条：给子进程设环境变量，以及判断当前项目根是否落在临时工作区里。",
-    en: "The cursor-agent used for summarisation inherits the user's Cursor configuration and can re-trigger the MCP server and hooks, causing recursion and quota burn; the two guards are an environment marker on the child process and checking whether the project root sits inside the scratch workspace.",
+    zh: "项目用 mem0 的 agent_id 标识，同时限制向量检索、实体索引和近期消息回放。不同项目可以共享一个历史数据库。",
+    en: "Repository isolation uses mem0's agent_id for vector searches, entity indexing and recent-message replay, allowing repositories to share one history database.",
   },
   {
     tag: "filters",
@@ -64,13 +49,13 @@ const DOCS = [
   },
   {
     tag: "signals",
-    zh: "mem0 的检索是语义、BM25 关键词、实体加权三路并行打分后融合，但它的词形还原只取 ASCII，实体抽取只认引号内容、大写专名和代码标识符。所以纯中文查询只有语义信号，含文件名或命令名的查询三路都能命中。",
-    en: "mem0 fuses three retrieval signals in parallel — semantic, BM25 keyword and entity boost — but its lemmatiser keeps only ASCII and its entity extractor recognises quoted text, capitalised proper nouns and code identifiers, so a Chinese-only query gets the semantic signal alone while a query naming a file or command hits all three.",
+    zh: "mem0 融合语义相似度、BM25 关键词和实体权重。英文标识符有助于检索，逐路分数取决于查询、词形还原和已建立的实体链接。",
+    en: "mem0 fuses semantic similarity, BM25 keyword scoring and entity boosts. English identifiers can help retrieval; each score depends on the query, stemming and stored entity links.",
   },
   {
     tag: "entity-path",
-    zh: "mem0 的实体抽取与链接只发生在开启抽取的写入路径，原文写入路径不写实体库。所以原文存储的记忆只有语义和 BM25 两路信号，需要实体加权就得开抽取。",
-    en: "mem0 extracts and links entities only on the inference write path; the verbatim write path never touches the entity store, so verbatim memories carry just the semantic and BM25 signals and entity boosting requires turning inference on.",
+    zh: "mem0 的原文新建路径不建立实体链接。抽取写入和修改记忆正文时可以建立实体链接。",
+    en: "mem0 does not link entities when creating a verbatim record. Extraction and text-changing updates can create entity links.",
   },
   {
     tag: "dedupe",
@@ -98,9 +83,6 @@ const DOCS = [
 const QUERIES = [
   { tag: "wal", zh: "WAL 应该在什么时候设置", en: "when should WAL be enabled" },
   { tag: "isolation", zh: "别的仓库的记忆会不会串进来", en: "can memories from another repository leak in" },
-  { tag: "cursor-cli", zh: "为什么总结模型不直接用 OpenAI 接口", en: "why not use the OpenAI API for summarisation" },
-  { tag: "prompt-size", zh: "抽取的提示词太长了怎么传给模型", en: "how is a very long extraction prompt passed to the model" },
-  { tag: "recursion", zh: "怎么防止总结的时候自己套自己", en: "how is recursion during summarisation prevented" },
   { tag: "filters", zh: "过滤条件该怎么写才不会被改掉", en: "how should filters be written so they are not rewritten" },
   { tag: "signals", zh: "中文查询的关键词匹配有效吗", en: "does keyword matching work for Chinese queries" },
   { tag: "entity-path", zh: "什么情况下才会有实体加权", en: "when does entity boosting actually apply" },

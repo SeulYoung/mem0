@@ -45,25 +45,6 @@ async function call(client, name, args = {}) {
   return JSON.parse(text);
 }
 
-async function hookContext(directory) {
-  const child = spawn(process.execPath, [fileURLToPath(new URL("../src/hooks/session-start.mjs", import.meta.url))], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, MEM0_LOCAL_HOME: path.join(root, "store"), MEM0_LOCAL_USER_ID: "read-test-user",
-      MEM0_LOCAL_NO_LLM: "1", MEM0_LOCAL_NO_RERANK: "1", MEM0_LOCAL_PROBE: "1" },
-  });
-  let output = "";
-  let errorOutput = "";
-  child.stdout.on("data", (chunk) => { output += chunk; });
-  child.stderr.on("data", (chunk) => { errorOutput += chunk; });
-  const completed = new Promise((resolve, reject) => {
-    child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolve() : reject(new Error(errorOutput)));
-  });
-  child.stdin.end(JSON.stringify({ workspace_roots: [directory] }));
-  await completed;
-  return JSON.parse(output).additional_context;
-}
-
 async function fails(client, name, args, pattern) {
   const result = await client.callTool({ name, arguments: args });
   assert.equal(result.isError, true, `${name} should reject ${JSON.stringify(args)}`);
@@ -135,8 +116,6 @@ Keep the literal \n in documentation; this paragraph starts after a real blank l
   assert.ok(markdown.includes(`#### [fact] [evidence=inferred VERIFY] (id: ${formatted.ids[0].slice(0, 8)})\n\n${multiline}`),
     "metadata precedes prose and quotes, paths, paragraphs and literal escapes survive MCP transport");
   assert.ok(markdown.includes(`\n\n${original}\n\n`), "memory entries are separated by blank lines");
-  assert.equal(await hookContext(path.join(root, "repo-one")), markdown,
-    "the hook and MCP context tool deliver the same rendered text");
   await call(one, "memory_delete", { id: formatted.ids[0] });
   checks += 1;
   const record = await call(one, "memory_get", { id: id.slice(0, 8).toUpperCase() });
@@ -232,7 +211,7 @@ Keep the literal \n in documentation; this paragraph starts after a real blank l
   await fails(one, "memory_update", { id: prefix, kind: "fact" }, /matches.*use more characters/);
   await fails(two, "memory_get", { id: prefix }, /No memory.*scope/);
 
-  // Old config switches control automatic delivery, not explicit read tools.
+  // Guidance switches only affect the handshake. Explicit reads still work.
   const disabledHome = path.join(root, "disabled-store");
   fs.mkdirSync(disabledHome);
   fs.writeFileSync(path.join(disabledHome, "config.json"), JSON.stringify({
@@ -281,12 +260,11 @@ Keep the literal \n in documentation; this paragraph starts after a real blank l
     if (sdkChecks) {
       const cachedReranker = path.join(path.dirname(cachedModel), "transformers");
       assert.ok(fs.existsSync(cachedReranker), `Reranker cache missing: ${cachedReranker}`);
-      // Earlier suites detect dimensions with reranking disabled, which can
-      // persist that effective setting. Keep model checks in a fresh store.
+      // Keep reranking checks independent of earlier store contents.
       fs.cpSync(cachedModel, path.join(sdkHome, "models", model), { recursive: true });
       fs.cpSync(cachedReranker, path.join(sdkHome, "models", "transformers"), { recursive: true });
     }
-    const scripts = ["test-mcp.mjs", "test-cli.mjs", "test-health.mjs"];
+    const scripts = ["test-mcp.mjs", "test-cli.mjs", "test-health.mjs", "test-watchdog.mjs"];
     if (sdkChecks) scripts.push("test-prompts.mjs", "test-injection.mjs", "test-retrieval.mjs", "test-llm.mjs");
     for (const script of scripts) {
       const scriptHome = ["test-retrieval.mjs", "test-llm.mjs"].includes(script) ? sdkHome : compatHome;

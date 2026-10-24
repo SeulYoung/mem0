@@ -11,9 +11,8 @@
  *   node scripts/rekey-project.mjs --from <old-id>            # dry run
  *   node scripts/rekey-project.mjs --from <old-id> --yes      # apply
  *
- * `--to` defaults to whatever the current working directory resolves to. Only
- * the scoping keys are rewritten — ids, dates, kinds, expiries and the text are
- * untouched — so the same command with --from and --to swapped undoes it.
+ * `--to` defaults to the repository in the current working directory. The
+ * script backs up each changed database and preserves memory IDs and content.
  *
  * This works on the stored payloads rather than through mem0's API, because
  * `agent_id` is one of the identity keys mem0's `update()` refuses to change.
@@ -38,9 +37,9 @@ const fromId = typeof flag("from") === "string" ? flag("from") : null;
 if (!fromId) {
   const here = resolveProject();
   out("repository ids in the store:");
-  for (const { id, count, name, legacy } of await inventory()) {
+  for (const { id, count, name } of await inventory()) {
     const label = name && name !== id ? `  (${name})` : "";
-    out(`  ${count.toString().padStart(4)}  ${id}${label}${legacy ? "  [not scoped as agent_id — run migrate-to-agent-scope.mjs]" : ""}`);
+    out(`  ${count.toString().padStart(4)}  ${id}${label}`);
   }
   out("");
   out(`this directory resolves to: ${here.id}${here.remote ? "" : "  (no git remote — fallback id)"}`);
@@ -63,13 +62,7 @@ const toId = asEntityId(explicitTo ?? current.id);
 if (toId === fromId) throw new Error(`--from and --to are both "${fromId}"; nothing to do.`);
 
 const apply = flag("yes") === true;
-const report = await retag({
-  // Legacy rows are matched too: before the move to `agent_id` the same id lived
-  // in a `project` metadata key, and a store that was never migrated should
-  // still be re-keyable in one step.
-  decide: (payload) => ((payload.agent_id ?? payload.project) === fromId ? toId : null),
-  apply,
-});
+const report = await retag({ fromId, toId, apply });
 
 out(`from  ${fromId}`);
 out(`to    ${toId}`);

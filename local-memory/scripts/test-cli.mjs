@@ -63,6 +63,12 @@ try {
   check("the value flag was applied", added.includes("[convention]"), added.split("\n")[0]);
   check("the evidence level derived confidence", added.includes("evidence=verified confidence=0.90"), added.split("\n")[0]);
   check("verified evidence received a timestamp", added.includes("verified:"));
+  const pruneWithoutMode = spawnSync(process.execPath, [CLI, "prune"], { encoding: "utf8" });
+  check(
+    "prune requires an explicit mode",
+    pruneWithoutMode.status === 1 && pruneWithoutMode.stderr.includes("Use --expired or specify --kind"),
+  );
+  check("kind-based pruning can preview current categories", cli("prune", "--kind", "convention", "--days", "0").includes(BODY));
 
   // A switch placed before the text: the query must survive it.
   const searched = run("search", "--all", MARKER, "--top", "3");
@@ -77,7 +83,7 @@ try {
   // matters as much as that it appears: on stderr it stays out of the records,
   // and `test-retrieval.mjs` is what pins down when it fires.
   check(
-    "a query that reaches only the embedding model says so, on stderr",
+    "a query without Latin letters or digits gets a warning on stderr",
     searched.stderr.includes("no Latin letters or digits") && !searched.stdout.includes("no Latin letters"),
   );
 

@@ -9,12 +9,16 @@
  * --notify also fires one real desktop notification, which is the only way to
  * find out whether the toast actually reaches your screen.
  */
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describeChanges, fingerprint, formatAge, hostFromExecPath, readHeartbeat, writeHeartbeat } from "../src/health.mjs";
+import {
+  codexServerProblem, describeChanges, fingerprint, formatAge, hostFromExecPath,
+  readCodexServer, readHeartbeat, resolveCodexCommand, writeHeartbeat,
+} from "../src/health.mjs";
 import { isSilenced, probeRuntime } from "../src/watchdog.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -32,13 +36,41 @@ const current = fingerprint();
 check("names the running node", current.nodeVersion === process.version, current.nodeVersion);
 check("records the native ABI", /^\d+$/.test(current.abi), `ABI ${current.abi}`);
 check("identifies the host runtime", typeof current.host === "string" && current.host.length > 0, current.host);
-check("hashes our own mcp.json entry", typeof current.mcpEntry === "string", current.mcpEntry);
+
+process.stdout.write("\n== Codex configuration query\n");
+const entry = { name: "mem0-local", enabled: true, transport: { type: "stdio", command: process.execPath, args: [] } };
+const queried = readCodexServer({
+  projectDir: repoRoot,
+  command: process.execPath,
+  run: (command, args, options) => {
+    assert.equal(command, process.execPath);
+    assert.deepEqual(args, ["mcp", "list", "--json"]);
+    assert.equal(options.cwd, repoRoot);
+    assert.equal(options.windowsHide, true);
+    assert.ok(options.timeout > 0);
+    return { status: 0, stdout: JSON.stringify([{ name: "other-server" }, entry]) };
+  },
+});
+check("queries Codex's effective config in the project directory", queried.name === entry.name);
+check("an enabled local server is accepted", codexServerProblem(queried) === null);
+check("an explicit CLI path wins over auto-discovery", resolveCodexCommand(process.execPath) === process.execPath);
+check("a missing entry is returned as absent", readCodexServer({ run: () => ({ status: 0, stdout: "[]" }) }) === null);
+for (const result of [
+  { error: { code: "ENOENT" } },
+  { status: 1, stderr: "secret-token-should-not-be-logged" },
+  { status: 0, stdout: "not JSON" },
+  { status: 0, stdout: "{}" },
+]) {
+  assert.throws(() => readCodexServer({ run: () => result }), (error) =>
+    /Codex/.test(error.message) && !error.message.includes("secret-token"));
+  check("an unreadable or malformed config is reported without credentials", true);
+}
 
 process.stdout.write("\n== reading versions off a bundled runtime path\n");
 check(
   "JetBrains layout",
-  hostFromExecPath("C:\\Users\\me\\AppData\\Local\\JetBrains\\CLion2026.2\\acp-agents\\cursor\\2026.07.23\\dist-package\\node.exe") ===
-    "CLion2026.2 / cursor 2026.07.23",
+  hostFromExecPath("C:\\Users\\me\\AppData\\Local\\JetBrains\\CLion2026.2\\acp-agents\\agent\\1.2.3\\dist-package\\node.exe") ===
+    "CLion2026.2 / agent 1.2.3",
 );
 check("a plain install is not mistaken for one", hostFromExecPath("C:\\Program Files\\nodejs\\node.exe") === "system node");
 
@@ -46,17 +78,6 @@ process.stdout.write("\n== change detection\n");
 check("an unchanged environment is quiet", describeChanges(current, current).length === 0);
 const abiBump = describeChanges({ ...current, abi: "115", nodeVersion: "v20.11.0" }, current);
 check("an ABI bump is reported", abiBump.some((line) => line.startsWith("node ABI")), abiBump.join("; "));
-// A fixture file, not ~/.cursor/mcp.json: on a machine without Cursor the real
-// entry is already "absent", and comparing it with "absent" proves nothing.
-const mcpFixture = path.join(os.tmpdir(), `mem0-mcp-test-${process.pid}.json`);
-fs.writeFileSync(mcpFixture, JSON.stringify({ mcpServers: { "mem0-local": { command: "node", args: ["server.mjs"] } } }));
-const registered = fingerprint({ mcpFile: mcpFixture });
-fs.rmSync(mcpFixture, { force: true });
-check("a registered entry is hashed", /^[0-9a-f]{12}$/.test(registered.mcpEntry), registered.mcpEntry);
-check(
-  "losing the mcp.json entry is reported",
-  describeChanges(registered, fingerprint({ mcpFile: mcpFixture })).some((line) => line.includes("mcp.json")),
-);
 check(
   "a moved executable alone still reports once",
   describeChanges({ ...current, node: "C:\\elsewhere\\node.exe" }, current).length === 1,
@@ -64,7 +85,7 @@ check(
 
 process.stdout.write("\n== heartbeat round trip\n");
 const heartbeatFile = path.join(os.tmpdir(), `mem0-heartbeat-test-${process.pid}.json`);
-const written = writeHeartbeat({ project: "test-project", store: "ok", memories: 3 }, heartbeatFile);
+const written = writeHeartbeat({ project: "test-project", store: "ok" }, heartbeatFile);
 const read = readHeartbeat(heartbeatFile);
 check("survives a write and read", read.project === "test-project" && read.store === "ok");
 check("carries the fingerprint with it", read.abi === current.abi && read.node === current.node);
